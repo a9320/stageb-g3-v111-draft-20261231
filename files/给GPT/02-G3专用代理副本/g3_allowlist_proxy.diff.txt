@@ -1,0 +1,106 @@
+--- g2/g1c_allowlist_proxy.py (6505 B)
++++ g3/g3_allowlist_proxy.py v1.1.1 (draft)
+@@ -1,13 +1,16 @@
+ #!/usr/bin/env python3
+ # -*- coding: utf-8 -*-
+-"""G1-C allowlist CONNECT/HTTP proxy (stdlib only).
++"""G3-dedicated allowlist CONNECT/HTTP proxy (stdlib only; derived from /root/g2/g1c_allowlist_proxy.py).
+ 
++- G3 copy (v1.1.1): semantics unchanged except connection-level idle timeout:
++  a connection is closed only when NO bytes flow in EITHER direction for --idle-timeout seconds (default 600.0s).
++  (no per-direction recv timeout; long one-way HTTPS downloads are not cut while data flows).
+ - Listens ONLY on 127.0.0.1:<port>.
+ - Exact hostname allowlist (lowercase); no wildcard, no suffix match.
+ - CONNECT allowed only to port 443 for allowlisted exact host.
+ - Plain HTTP GET/HEAD allowed only to allowlisted exact host (port 80).
+-- Every request decision logged as JSONL to --log.
++- Every request decision logged as JSONL to --log (plus idle_timeout_close event on idle close).
+ """
+-import argparse, datetime, json, socket, socketserver, threading, urllib.parse
++import argparse, datetime, json, socket, socketserver, threading, time, urllib.parse
+ 
+ SO_MARK = 36
+@@ -39,4 +42,5 @@
+     allow = set()
+     log_path = None
++    idle_timeout = 600.0
+ 
+     def _log(self, rec):
+@@ -74,4 +78,5 @@
+ 
+     def _handle_connect(self, target):
++        self._cur_target = target
+         host, sep, port_s = target.rpartition(":")
+         host = host.lower()
+@@ -93,4 +98,5 @@
+ 
+     def _handle_http(self, method, target):
++        self._cur_target = target
+         u = urllib.parse.urlsplit(target)
+         host = (u.hostname or "").lower()
+@@ -115,5 +121,31 @@
+ 
+     def _relay(self, up):
+-        up.settimeout(60); self.connection.settimeout(60)
++        # G3 copy: connection-level idle timeout (activity in EITHER direction resets the timer);
++        # no per-direction recv timeout, so one-way HTTPS downloads are not cut while data flows.
++        up.settimeout(None); self.connection.settimeout(None)
++        idle = float(self.idle_timeout)
++        last = [time.monotonic()]
++        lk = threading.Lock()
++        done = threading.Event()
++
++        def touch():
++            with lk:
++                last[0] = time.monotonic()
++
++        def monitor():
++            step = min(0.5, max(0.05, idle / 10.0))
++            while not done.is_set():
++                time.sleep(step)
++                with lk:
++                    idle_for = time.monotonic() - last[0]
++                if idle_for >= idle:
++                    try: self.connection.shutdown(socket.SHUT_RDWR)
++                    except Exception: pass
++                    try: up.shutdown(socket.SHUT_RDWR)
++                    except Exception: pass
++                    try: self._log({"event": "idle_timeout_close", "target": getattr(self, "_cur_target", None), "idle_for": round(idle_for, 3), "idle_timeout": idle})
++                    except Exception: pass
++                    return
++
+         def pipe(a, b):
+             try:
+@@ -121,4 +153,5 @@
+                     d = a.recv(65536)
+                     if not d: break
++                    touch()
+                     b.sendall(d)
+             except Exception:
+@@ -128,5 +161,9 @@
+         t1 = threading.Thread(target=pipe, args=(self.connection, up), daemon=True)
+         t2 = threading.Thread(target=pipe, args=(up, self.connection), daemon=True)
+-        t1.start(); t2.start(); t1.join(); t2.join()
++        tm = threading.Thread(target=monitor, daemon=True)
++        t1.start(); t2.start(); tm.start()
++        t1.join(); t2.join()
++        done.set()
++        tm.join(timeout=2)
+         try: up.close()
+         except Exception: pass
+@@ -141,10 +178,14 @@
+     ap.add_argument("--allow", required=True)
+     ap.add_argument("--log", required=True)
++    ap.add_argument("--idle-timeout", type=float, default=600.0)
+     a = ap.parse_args()
++    if a.idle_timeout <= 0:
++        ap.error("--idle-timeout must be > 0")
+     Handler.allow = set(h.strip().lower() for h in a.allow.split(",") if h.strip())
+     Handler.log_path = a.log
++    Handler.idle_timeout = a.idle_timeout
+     srv = Server(("127.0.0.1", a.port), Handler)
+     with open(a.log, "a", encoding="utf-8") as f:
+-        f.write(json.dumps({"ts": now(), "event": "proxy_start", "port": a.port, "allow": sorted(Handler.allow)}) + "\n")
++        f.write(json.dumps({"ts": now(), "event": "proxy_start", "port": a.port, "allow": sorted(Handler.allow), "idle_timeout": a.idle_timeout}) + "\n")
+     srv.serve_forever()
+ 
